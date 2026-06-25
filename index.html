@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <!-- 보안: 외부로의 네트워크 전송 차단 (혹시 악성 스크립트가 실행돼도 데이터 유출 방지) -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; manifest-src 'self'; base-uri 'none'; form-action 'none';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none';" />
 <!-- 아이폰 '홈 화면에 추가' 시 앱처럼 동작 -->
 <meta name="theme-color" content="#3b6ef5" />
 <meta name="mobile-web-app-capable" content="yes" />
@@ -132,6 +132,7 @@
       <button data-mode="run" class="active">▶ 실행</button>
       <button data-mode="edit">✏️ 편집</button>
     </div>
+    <button class="btn-primary" id="publishBtn">🚀 발행</button>
     <button class="btn-ghost" id="exportBtn">⬇ 내보내기</button>
     <button class="btn-ghost" id="importBtn">⬆ 가져오기</button>
     <input type="file" id="importFile" accept="application/json" class="hidden" />
@@ -224,9 +225,36 @@ function safeGet(k) { try { return localStorage.getItem(k); } catch (e) { return
 function safeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { memStore = v; } }
 
 function save() { safeSet(STORAGE_KEY, JSON.stringify(state)); }
-function load() {
+
+/* 동기화 방식(A):
+ *  - 공유 내용은 저장소의 data.json 에 들어 있고 publishedAt(발행 시각)을 가진다.
+ *  - 기기는 마지막으로 받아들인 발행 시각(_seen)을 기억한다.
+ *  - data.json 이 _seen 보다 새것이면 그걸 받아들인다 → 폰들이 자동으로 최신본을 봄.
+ *  - 편집자가 '발행'하면 새 publishedAt 으로 data.json 을 만들어 push 한다. */
+const SEEN_KEY = STORAGE_KEY + '_seen';
+
+async function load() {
+  // 1) 우선 이 기기에 저장된 내용을 불러온다 (오프라인에서도 동작)
   const raw = safeGet(STORAGE_KEY);
   if (raw) { try { const clean = sanitizeState(JSON.parse(raw)); if (clean) state = clean; } catch (e) {} }
+
+  // 2) 공유본(data.json) 확인 — 더 새것이면 받아들인다
+  try {
+    const res = await fetch('data.json', { cache: 'no-store' });
+    if (res.ok) {
+      const raw2 = await res.json();
+      const remote = sanitizeState(raw2);
+      const remoteAt = Number(raw2.publishedAt) || 0;
+      const seen = Number(safeGet(SEEN_KEY)) || 0;
+      if (remote && remoteAt > seen) {       // 새 발행본 채택
+        state = remote;
+        safeSet(SEEN_KEY, String(remoteAt));
+        save();
+      }
+    }
+  } catch (e) { /* 파일 모드·오프라인이면 무시하고 로컬 사용 */ }
+
+  // 3) 아무 내용도 없으면 예시 데이터
   if (!state.trees || !state.trees.length) {
     state.trees = [ makeSampleTree() ];
     state.currentTreeId = state.trees[0].id;
@@ -644,6 +672,20 @@ function exportData() {
   a.download = '장애대처-백업.json';
   a.click(); URL.revokeObjectURL(a.href);
 }
+
+/* 발행: 현재 내용을 data.json(공유본)으로 내려받는다.
+ * 이 파일을 저장소에 올리면(push) 모든 기기가 자동으로 받아본다. */
+function publishData() {
+  const at = Date.now();
+  const payload = { publishedAt: at, trees: state.trees }; // 공유할 내용만 담음
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'data.json';
+  a.click(); URL.revokeObjectURL(a.href);
+  safeSet(SEEN_KEY, String(at));   // 방금 발행한 내가 최신 기준
+  alert('data.json 파일이 다운로드되었습니다.\n\n이 파일을 저장소에 올리면(발행) 1~2분 뒤 모든 폰에 반영됩니다.\n(PC에서 발행하기 스크립트를 쓰면 자동으로 올라갑니다)');
+}
 function importData(file) {
   const reader = new FileReader();
   reader.onload = () => {
@@ -706,6 +748,7 @@ document.querySelectorAll('.catBtn').forEach(b => b.onclick = () => { modalCat =
 document.getElementById('mCancel').onclick = closeModal;
 document.getElementById('mSave').onclick = saveTreeModal;
 document.getElementById('modal').onclick = (e) => { if (e.target.id === 'modal') closeModal(); };
+document.getElementById('publishBtn').onclick = publishData;
 document.getElementById('exportBtn').onclick = exportData;
 document.getElementById('importBtn').onclick = () => document.getElementById('importFile').click();
 document.getElementById('importFile').onchange = (e) => { if (e.target.files[0]) importData(e.target.files[0]); };
@@ -713,13 +756,16 @@ document.getElementById('importFile').onchange = (e) => { if (e.target.files[0])
 /* 버전 라벨 표시 */
 document.getElementById('verLabel').textContent = IS_TEAM ? 'B · 팀 공유용 (권한자만 편집)' : 'A · 개인용 (자유 편집)';
 
-try {
-  load(); resetRun(); resetEdit(); render();
-} catch (e) {
-  // 초기화 실패해도 빈 화면 대신 원인을 보여줌
-  document.getElementById('main').innerHTML =
-    '<div style="padding:20px;color:#b00020;">초기화 오류: ' + escapeHtml(String((e && e.message) || e)) + '</div>';
-}
+(async function init() {
+  try {
+    await load();          // 공유본(data.json)까지 확인 후
+    resetRun(); resetEdit(); render();
+  } catch (e) {
+    // 초기화 실패해도 빈 화면 대신 원인을 보여줌
+    document.getElementById('main').innerHTML =
+      '<div style="padding:20px;color:#b00020;">초기화 오류: ' + escapeHtml(String((e && e.message) || e)) + '</div>';
+  }
+})();
 </script>
 </body>
 </html>
